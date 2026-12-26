@@ -1,0 +1,245 @@
+"""
+Simulasi Kontrol Load Shedding Otomatis Berbasis Monitoring Tegangan & Arus Aki 12V.
+Model aki: Equivalent Circuit Model (ECM) 1-RC (R0 + R1||C1 + OCV(SoC)).
+Kontroler: State Machine + Debounce/Hysteresis berbasis V_term, I_bat, dan estimasi SoC.
+"""
+
+from __future__ import annotations
+
+import csv
+from dataclasses import dataclass, field
+from pathlib import Path
+import numpy as np
+import matplotlib.pyplot as plt
+
+
+@dataclass
+class LoadChannel:
+    name: str
+    priority: int          # 1 = paling kritis (jangan diputus), angka lebih besar = lebih awal di-shed
+    current_a: float       # arus nominal saat aktif (A)
+    enabled: bool = True
+    min_on_time_s: float = 2.0
+    last_toggle_s: float = -999.0
+
+
+@dataclass
+class BatteryParams:
+    capacity_ah: float = 60.0
+    r0_ohm: float = 0.006          # resistansi internal ohmik (Ohm)
+    r1_ohm: float = 0.004          # resistansi polarisasi (Ohm)
+    c1_f: float = 300.0            # kapasitansi polarisasi (F)
+    v_nom: float = 12.6
+    soc_init: float = 0.78
+    v_cutoff: float = 10.2         # batas proteksi bawah ekstrem
+
+
+@dataclass
+class ControllerConfig:
+    shed_v_threshold: float = 11.85     # mulai shed jika V_term turun di bawah ini
+    restore_v_threshold: float = 12.35    # restore jika V_term naik di atas ini (hysteresis)
+    critical_soc_shed: float = 0.35       # paksa shed beban non-kritis jika SoC rendah
+    debounce_s: float = 1.5               # cegah relay chattering
+    allow_shed_priority_le: int = 1       # priority <= 1 (ECU, ABS, hazard) tidak di-shed
+
+
+def ocv_from_soc(soc: float) -> float:
+    """Kurva pendekatan OCV aki timbal-asam 12V (piecewise linear / smooth)."""
+    soc_clamped = float(np.clip(soc, 0.0, 1.0))
+    soc_pts = np.array([0.0, 0.2, 0.5, 0.8, 1.0])
+    v_pts = np.array([11.60, 11.95, 12.30, 12.60, 12.78])
+    return float(np.interp(soc_clamped, soc_pts, v_pts))
+
+
+def run_simulation(duration_s: float = 120.0, dt: float = 0.05) -> list[dict]:
+    steps = int(duration_s / dt)
+    t = np.arange(steps) * dt
+
+    bat = BatteryParams()
+    cfg = ControllerConfig()
+
+    channels = [
+        LoadChannel("ECU_ABS_Safety", priority=1, current_a=8.0, enabled=True),
+        LoadChannel("Headlights_Low", priority=2, current_a=10.0, enabled=True),
+        LoadChannel("HVAC_Blower", priority=3, current_a=14.0, enabled=True),
+        LoadChannel("Infotainment_USB", priority=4, current_a=4.5, enabled=True),
+        LoadChannel("Seat_Heater", priority=5, current_a=12.0, enabled=True),
+    ]
+
+    soc = bat.soc_init
+    v_rc = 0.0
+    shed_timer = 0.0
+    restore_timer = 0.0
+    state = "NORMAL"
+
+    logs: list[dict] = []
+    rng = np.random.default_rng(42)
+
+    for k in range(steps):
+        tk = float(t[k])
+
+        # Skenario operasi kendaraan:
+        # 0-15s: idle/engine off (parasitic + beban aktif)
+        # 15-18s: cranking burst (arus tinggi)
+        # 18-45s: alternator lemah/gagal (belt slip / fault)
+        # 45-75s: beban tinggi menyala (HVAC + Seat Heater)
+        # 75-120s: alternator pulih normal
+        if 15.0 <= tk < 18.0:
+            i_crank = 165.0
+            i_alt = 0.0
+            mode = "CRANKING"
+        elif 18.0 <= tk < 45.0:
+            i_crank = 0.0
+            i_alt = 12.0
+            mode = "ALT_DEGRADED"
+        elif 45.0 <= tk < 75.0:
+            i_crank = 0.0
+            i_alt = 22.0
+            mode = "HIGH_LOAD"
+        elif tk >= 75.0:
+            i_crank = 0.0
+            i_alt = 68.0
+            mode = "ALT_NORMAL"
+        else:
+            i_crank = 0.0
+            i_alt = 0.0
+            mode = "IDLE"
+
+        # Aktifkan beban tambahan pada fase HIGH_LOAD jika belum di-shed
+        if abs(tk - 45.0) < dt:
+            for ch in channels:
+                if ch.name == "Seat_Heater" and (tk - ch.last_toggle_s) > 5.0:
+                    ch.enabled = True
+
+        i_loads = sum(ch.current_a for ch in channels if ch.enabled)
+        # Konvensi arus: positif = discharge (keluar dari aki), negatif = charging
+        i_bat_true = i_crank + i_loads - i_alt
+
+        # Sensor noise (ADC monitoring)
+        v_noise = float(rng.normal(0.0, 0.02))
+        i_noise = float(rng.normal(0.0, 0.35))
+
+        # Update dinamika ECM 1-RC
+        tau = bat.r1_ohm * bat.c1_f
+        dv_rc = (-v_rc / tau + i_bat_true / bat.c1_f) * dt
+        v_rc += dv_rc
+
+        ocv = ocv_from_soc(soc)
+        v_term_true = ocv - i_bat_true * bat.r0_ohm - v_rc
+        v_meas = v_term_true + v_noise
+        i_meas = i_bat_true + i_noise
+
+        # Update SoC (coulomb counting)
+        soc -= (i_bat_true * dt) / (bat.capacity_ah * 3600.0)
+        soc = float(np.clip(soc, 0.0, 1.0))
+
+        # Kontrol Load Shedding (abaikan lonjakan sesaat saat cranking agar starter tidak mati)
+        if mode != "CRANKING":
+            need_shed = (v_meas < cfg.shed_v_threshold) or (soc < cfg.critical_soc_shed)
+            can_restore = (v_meas > cfg.restore_v_threshold) and (soc >= cfg.critical_soc_shed + 0.05)
+
+            if need_shed:
+                shed_timer += dt
+                restore_timer = 0.0
+            elif can_restore:
+                restore_timer += dt
+                shed_timer = 0.0
+            else:
+                shed_timer = max(0.0, shed_timer - dt)
+                restore_timer = max(0.0, restore_timer - dt)
+
+            # Shed bertahap dari prioritas terendah (angka terbesar)
+            if shed_timer >= cfg.debounce_s:
+                candidates = sorted(
+                    [c for c in channels if c.enabled and c.priority > cfg.allow_shed_priority_le],
+                    key=lambda c: c.priority,
+                    reverse=True,
+                )
+                if candidates:
+                    target = candidates[0]
+                    if (tk - target.last_toggle_s) >= target.min_on_time_s:
+                        target.enabled = False
+                        target.last_toggle_s = tk
+                        shed_timer = 0.0
+                        state = "SHEDDING"
+
+            # Restore bertahap dari prioritas tertinggi (angka terkecil)
+            if restore_timer >= cfg.debounce_s * 1.5:
+                restorable = sorted(
+                    [c for c in channels if not c.enabled and c.priority > cfg.allow_shed_priority_le],
+                    key=lambda c: c.priority,
+                )
+                if restorable:
+                    target = restorable[0]
+                    if (tk - target.last_toggle_s) >= target.min_on_time_s:
+                        target.enabled = True
+                        target.last_toggle_s = tk
+                        restore_timer = 0.0
+                        state = "RESTORING"
+
+        active_count = sum(1 for c in channels if c.enabled)
+        if active_count == len(channels):
+            state = "NORMAL"
+        elif active_count <= cfg.allow_shed_priority_le + 1 and mode != "CRANKING":
+            state = "EMERGENCY_BUS"
+
+        row = {
+            "time_s": round(tk, 3),
+            "mode": mode,
+            "state": state,
+            "v_meas": round(v_meas, 3),
+            "i_meas": round(i_meas, 2),
+            "soc": round(soc, 4),
+            "active_loads_a": round(i_loads, 2),
+            "shed_channels": "|".join(c.name for c in channels if not c.enabled),
+        }
+        logs.append(row)
+
+    return logs
+
+
+def save_outputs(logs: list[dict], out_dir: Path = Path("outputs")) -> None:
+    out_dir.mkdir(parents=True, exist_ok=True)
+    csv_path = out_dir / "sim_log.csv"
+    with csv_path.open("w", newline="", encoding="utf-8") as f:
+        writer = csv.DictWriter(f, fieldnames=list(logs[0].keys()))
+        writer.writeheader()
+        writer.writerows(logs)
+
+    t = np.array([r["time_s"] for r in logs])
+    v = np.array([r["v_meas"] for r in logs])
+    i = np.array([r["i_meas"] for r in logs])
+    soc = np.array([r["soc"] * 100.0 for r in logs])
+    loads = np.array([r["active_loads_a"] for r in logs])
+
+    fig, axes = plt.subplots(3, 1, figsize=(10, 7.5), sharex=True)
+    axes[0].plot(t, v, label="V_meas (V)")
+    axes[0].axhline(11.85, linestyle="--", label="Shed Threshold (11.85V)")
+    axes[0].axhline(12.35, linestyle=":", label="Restore Threshold (12.35V)")
+    axes[0].set_ylabel("Tegangan (V)")
+    axes[0].legend(loc="lower right")
+    axes[0].grid(True, alpha=0.3)
+
+    axes[1].plot(t, i, label="I_bat (+ discharge / - charge)")
+    axes[1].plot(t, loads, label="Active Loads (A)")
+    axes[1].set_ylabel("Arus (A)")
+    axes[1].legend(loc="upper right")
+    axes[1].grid(True, alpha=0.3)
+
+    axes[2].plot(t, soc, label="SoC (%)")
+    axes[2].set_ylabel("SoC (%)")
+    axes[2].set_xlabel("Waktu (s)")
+    axes[2].legend(loc="lower right")
+    axes[2].grid(True, alpha=0.3)
+
+    fig.suptitle("Simulasi Kontrol Load Shedding Otomatis Aki 12V")
+    fig.tight_layout()
+    fig.savefig(out_dir / "load_shedding_plot.png", dpi=150)
+    plt.close(fig)
+
+
+if __name__ == "__main__":
+    data = run_simulation()
+    save_outputs(data)
+    shed_events = [r for r in data if r["shed_channels"]]
+    print(f"Selesai. Total sample: {len(data)}, sample dengan load shedding: {len(shed_events)}")

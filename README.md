@@ -1,1 +1,0 @@
-# Simulasi-Kontrol-Load-Shedding-Otomatis-Aki-Kendaraan
